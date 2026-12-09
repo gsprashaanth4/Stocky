@@ -21,11 +21,11 @@ class Replay2:
         states, actions, rewards, next_states, dones = zip(*samples)
 
         return (
-            np.array(states),
-            np.array(actions),
-            np.array(rewards),
-            np.array(next_states),
-            np.array(dones, dtype=np.float32)
+            np.asarray(states, dtype=np.float32),
+            np.asarray(actions, dtype=np.int64),
+            np.asarray(rewards, dtype=np.float32),
+            np.asarray(next_states, dtype=np.float32),
+            np.asarray(dones, dtype=np.float32)
         )
     
     def calculateReturn(self, discount):

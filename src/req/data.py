@@ -1,32 +1,6 @@
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import os
-
-
-STOCKS = [
-    "AAPL", "MSFT", "GOOGL", "AMZN", "META",
-    "NVDA", "AMD", "AVGO", "ORCL", "CSCO",
-    "JPM", "BAC", "GS", "V", "MA",
-    "XOM", "CVX",
-    "CAT", "HON", "GE",
-    "WMT", "COST", "KO", "PG", "MCD",
-    "JNJ", "ABBV", "UNH",
-    "DIS", "UBER"
-]
-
-
-REQUIRED_COLUMNS = [
-    "Open",
-    "High",
-    "Low",
-    "Close",
-    "Adj Close",
-    "Volume",
-    "Dividends",
-    "Stock Splits"
-]
-
 
 def download_stock(ticker, start="2000-01-01", end=None):
 
@@ -37,85 +11,94 @@ def download_stock(ticker, start="2000-01-01", end=None):
         interval="1d",
         auto_adjust=False,
         actions=True,
-        progress=False
+        repair=False,
+        keepna=True,
+        prepost=False,
+        rounding=False,
+        progress=False,
+        multi_level_index=False
     )
 
-    if df.empty:
-        raise ValueError(f"No data downloaded for {ticker}")
+    if df is None or df.empty:
+        raise RuntimeError(f"N/A for {ticker}")
 
-    # Handle yfinance MultiIndex columns.
-    if isinstance(df.columns, pd.MultiIndex):
-
-        # Single-ticker download: remove the ticker level.
-        for level in range(df.columns.nlevels):
-            if ticker in df.columns.get_level_values(level):
-                df.columns = df.columns.droplevel(level)
-                break
-
-    # Ensure all expected columns exist.
-    for col in REQUIRED_COLUMNS:
-        if col not in df.columns:
-            if col in ["Dividends", "Stock Splits"]:
-                df[col] = 0.0
-            else:
-                raise ValueError(
-                    f"{ticker}: missing required column {col}"
-                )
-
-    df = df[REQUIRED_COLUMNS].copy()
-
-    # Keep the date as an explicit column.
     df.index.name = "Date"
     df = df.reset_index()
 
-    df["Ticker"] = ticker
+    required_columns = [
+        "Date",
+        "Open",
+        "High",
+        "Low",
+        "Close",
+        "Adj Close",
+        "Volume",
+        "Dividends",
+        "Stock Splits"
+    ]
 
-    # Basic data validation.
-    df = df.dropna(
-        subset=["Open", "High", "Low", "Close", "Volume"]
-    )
+    missing_columns = set(required_columns) - set(df.columns)
 
+    if missing_columns:
+        raise ValueError(f"Missing columns: {missing_columns}")
+
+    # making sure chrologically indexed data it is
+    df["Date"] = pd.to_datetime(df["Date"])
     df = df.sort_values("Date").reset_index(drop=True)
 
-    if (df["Close"] <= 0).any():
-        raise ValueError(f"{ticker}: non-positive closing price")
+    if df["Date"].duplicated().any():
+        raise ValueError("Duplicate dates found")
+
+    if not df["Date"].is_monotonic_increasing:
+        raise ValueError("Dates are not chronological")
+
+    # Validate OHLC prices.
+    price_columns = ["Open", "High", "Low", "Close", "Adj Close"]
+
+    missing_mask = df[price_columns].isna().any(axis=1)
+
+    if missing_mask.any():
+        print(f"Dropping {missing_mask.sum()} rows with missing OHLC values:")
+        print(df.loc[missing_mask, ["Date"] + price_columns])
+
+        df = df.loc[~missing_mask].reset_index(drop=True)
+
+    if not np.isfinite(df[price_columns].to_numpy()).all():
+        raise ValueError("Non-finite OHLC price values")
+
+    if (df[price_columns] <= 0).any().any():
+        raise ValueError("Non-positive OHLC prices")
+
+    # Validate OHLC relationships.
+    if (df["High"] < df["Low"]).any():
+        raise ValueError("High price is below Low price")
+
+    if (df["High"] < df[["Open", "Close"]].max(axis=1)).any():
+        raise ValueError("High price is inconsistent with Open/Close")
+
+    if (df["Low"] > df[["Open", "Close"]].min(axis=1)).any():
+        raise ValueError("Low price is inconsistent with Open/Close")
+
+    # Validate volume.
+    if df["Volume"].isna().any():
+        raise ValueError("Missing volume values")
 
     if (df["Volume"] < 0).any():
-        raise ValueError(f"{ticker}: negative volume")
+        raise ValueError("Negative volume values")
+
+    # Validate corporate actions.
+    action_columns = ["Dividends", "Stock Splits"]
+
+    if df[action_columns].isna().any().any():
+        raise ValueError("Missing corporate action values")
+
+    if not np.isfinite(df[action_columns].to_numpy()).all():
+        raise ValueError("Non-finite corporate action values")
+
+    if (df["Dividends"] < 0).any():
+        raise ValueError("Negative dividends")
+
+    if (df["Stock Splits"] < 0).any():
+        raise ValueError("Negative stock split values")
 
     return df
-
-
-def download_universe(
-    stocks=STOCKS,
-    start="2000-01-01",
-    end=None,
-    save_dir="data"
-):
-
-    os.makedirs(save_dir, exist_ok=True)
-
-    datasets = {}
-
-    for ticker in stocks:
-
-        print(f"Downloading {ticker} ...")
-
-        try:
-            df = download_stock(ticker, start, end)
-
-            datasets[ticker] = df
-
-            path = os.path.join(save_dir, f"{ticker}.csv")
-            df.to_csv(path, index=False)
-
-            print(
-                f"  {len(df)} rows | "
-                f"{df['Date'].min().date()} -> "
-                f"{df['Date'].max().date()}"
-            )
-
-        except Exception as e:
-            print(f"  FAILED: {ticker}: {e}")
-
-    return datasets

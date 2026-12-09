@@ -1,435 +1,311 @@
-# import time
-# import numpy as np
-# from req.WhatevPlot import WhatevPlot as wp
-# import pandas as pd
-# import yfinance as yf
-
-
-
-# class Envir:
-#     def __init__(self, buffer_size=252):
-#         self.buffer_size = buffer_size
-
-#         self.plots = wp(
-#             title="Stocky", 
-#             titles=["Just1", "Just2", "Just3", "Just4"], 
-#             buffer_size=self.buffer_size, 
-#             break_after=3, 
-#             fps=10,
-#             winx=1200, 
-#             winy=800
-#         )
-
-#         self.prev = 0
-#         self.alpha = 0.99
-
-#     def step(self, action):
-#         time.sleep(0.01)
-#         v = self.prev*self.alpha + np.random.rand()*(1-self.alpha)
-#         self.prev = v
-#         self.plots.update([v,v,v,v])
-
-#     def portfolio(self):
-
-
-#     def close(self):
-#         self.plots.close()
-
-#     def reward(self):
-
-#         self.reward = np.log(portfolio_after/portfolio_before)
-
-#         if (buy):
-#             if strong_bullish:
-#                 self.reward += 0.001
-#             elif strong_bearish:
-#                 self.reward -= 0.001
-
-#         elif (hold):
-#             if strong_bullish:
-#                 self.reward += 0.001
-#             elif strong_bearish:
-#                 self.reward -= 0.001
-
-#         elif (sell):
-#             if (potential_exhaustion):
-#                 self.reward += 0.001
-#             if (strong_bearish):
-#                 self.reward += 0.001
-#             if (downside_risk):
-#                 self.reward += 0.001
-#             if (strong_bullish):
-#                 self.reward -= 0.001
-
-
-
-
-
 import numpy as np
-import gymnasium as gym
-
-from gymnasium import spaces
+import pandas as pd
 
 from req.portfolio import Portfolio
-from req.features import FEATURE_COLUMNS
+from req.data import download_stock
+from req.features import calculate_features
+from req.windowd import create_observation_windows
+from req.normalization import FeatureNormalizer
 
+class StockTradingEnv:
 
-class StockEnvironment(gym.Env):
-
-    metadata = {"render_modes": []}
-
-    ACTIONS = np.array(
-        [0.0, 0.25, 0.50, 0.75, 1.0],
-        dtype=np.float32
-    )
+    ACTIONS = [0.0, 0.25, 0.50, 0.75, 1.0]
 
     def __init__(
         self,
         ticker,
-        data,
-        normalized_features,
-        lookback=20,
-        episode_length=252,
-        initial_cash=10_000.0,
+        initial_capital=10000.0,
         fee_rate=0.001,
-        slippage_rate=0.001
+        episode_length=252,
+        window=20,
+        seed=None,
+        train_end=None,
+        start="2000-01-01",
+        end=None
     ):
 
-        super().__init__()
-
+        if ticker is None:
+            raise RuntimeError("Invalid ticker")
+        
         self.ticker = ticker
+        self.WINDOW = window
 
-        self.data = data.reset_index(drop=True).copy()
-        self.features = normalized_features.reset_index(drop=True).copy()
-
-        self.lookback = lookback
-        self.episode_length = episode_length
-
-        self.initial_cash = initial_cash
+        self.initial_capital = initial_capital
         self.fee_rate = fee_rate
-        self.slippage_rate = slippage_rate
 
-        # -------------------------------------------
-        # Validate input data
-        # -------------------------------------------
+        # download data and compute features
+        self.raw_df = download_stock(ticker, start=start, end=end)
+        self.feature_df = calculate_features(self.raw_df)
 
-        if len(self.data) != len(self.features):
-            raise ValueError(
-                "Raw data and normalized features must have equal lengths."
-            )
+        # split with given train_end or 80/20 for train/test
+        if train_end is None:
+            split_idx = int(len(self.feature_df) * 0.8)
+            self.train_end = self.feature_df.iloc[split_idx]["Date"]
+        else:
+            self.train_end = pd.Timestamp(train_end)
 
-        if not all(
-            col in self.features.columns
-            for col in FEATURE_COLUMNS
-        ):
-            raise ValueError("Missing normalized feature columns.")
+        self.train_df = self.feature_df[
+            self.feature_df["Date"] < self.train_end
+        ].copy()
 
-        if len(self.data) < lookback + episode_length:
-            raise ValueError(
-                f"{ticker}: insufficient data for the requested "
-                f"lookback ({lookback}) and episode length "
-                f"({episode_length})."
-            )
+        self.test_df = self.feature_df[
+            self.feature_df["Date"] >= self.train_end
+        ].copy()
 
-        if self.data["Date"].duplicated().any():
-            raise ValueError(f"{ticker}: duplicate dates found.")
+        if self.train_df.empty or self.test_df.empty:
+            raise RuntimeError("Invalid train/test split")
 
-        if not self.data["Date"].is_monotonic_increasing:
-            raise ValueError(f"{ticker}: data is not chronological.")
+        # fit normalizer on the training data
+        self.normalizer = FeatureNormalizer(clip_value=5.0)
+        self.normalizer.fit(self.train_df)
 
-        if not self.data["Date"].equals(self.features["Date"]):
-            # Normalized features normally don't contain Date.
-            # Date alignment is checked by row order instead.
-            pass
-
-        # -------------------------------------------
-        # Action and observation spaces
-        # -------------------------------------------
-
-        self.action_space = spaces.Discrete(len(self.ACTIONS))
-
-        observation_size = (
-            lookback * len(FEATURE_COLUMNS) + 2
+        self.normalized_train_df = self.normalizer.transform(
+            self.train_df
+        )
+        
+        self.normalized_test_df = self.normalizer.transform(
+            self.test_df
         )
 
-        self.observation_space = spaces.Box(
-            low=-np.inf,
-            high=np.inf,
-            shape=(observation_size,),
-            dtype=np.float32
+        # combine normalized stuff for windows construction
+        self.normalized_df = pd.concat(
+            [self.normalized_train_df, self.normalized_test_df],
+            ignore_index=True
+        ).sort_values("Date").reset_index(drop=True)
+        
+        # compute observation windows
+        self.market_observations = create_observation_windows(
+            self.normalized_df,
+            self.WINDOW
         )
 
-        # -------------------------------------------
-        # Random episode starting point
-        # -------------------------------------------
+        # computing the dataframe of window's corresponding dates
+        observation_dates = self.normalized_df["Date"].iloc[
+            self.WINDOW - 1:
+        ].reset_index(drop=True)
 
-        self.np_random = np.random.default_rng()
+        train_mask = observation_dates < self.train_end
+        test_mask = observation_dates >= self.train_end
 
-        self.min_start = lookback - 1
+        self.train_observations = self.market_observations[
+            train_mask.to_numpy()
+        ]
+        
+        self.test_observations = self.market_observations[
+            test_mask.to_numpy()
+        ]
 
-        self.max_start = (
-            len(self.data) - 1 - episode_length
-        )
+        # train and test env data (features) for the network input
+        self.train_env_data = self.normalized_df.iloc[
+            self.WINDOW - 1:
+        ].reset_index(drop=True)
+        
+        self.train_env_data = self.train_env_data[
+            self.train_env_data["Date"] < self.train_end
+        ].reset_index(drop=True)
+        
+        self.test_env_data = self.normalized_df.iloc[
+            self.WINDOW - 1:
+        ].reset_index(drop=True)
+        
+        self.test_env_data = self.test_env_data[
+            self.test_env_data["Date"] >= self.train_end
+        ].reset_index(drop=True)
 
-        # Runtime variables.
+        # validations
+        if len(self.train_env_data) != len(self.train_observations):
+            raise ValueError("Training data/observation mismatch")
+        
+        if len(self.test_env_data) != len(self.test_observations):
+            raise ValueError("Testing data/observation mismatch")
+        
+        if len(self.train_env_data) < 2 or len(self.test_env_data) < 2:
+            raise ValueError("Insufficient data")
+        
+        # episode configuration.
+        self.train_episode_length = episode_length
+        
+        if episode_length is not None:
+            if episode_length <= 0 or episode_length >= len(self.train_env_data):
+                raise ValueError("Invalid episode length")
+
+        self.rng = np.random.default_rng(seed)
+        
+        # init in training mode.
+        self.train_state = True
+        
+        self.data = self.train_env_data
+        self.market_observations = self.train_observations
+        self.episode_length = self.train_episode_length
+        
+        self.index = 0
+        self.steps_elapsed = 0
+        
         self.portfolio = None
-        self.current_idx = None
-        self.steps = 0
+        self.done = False
 
-    # ===============================================
-    # Helpers
-    # ===============================================
 
-    def _get_price(self, idx, column):
 
-        return float(self.data.iloc[idx][column])
+    def switch_state(self):
+        
+        self.train_state = not self.train_state
+        
+        if self.train_state:
+        
+            self.data = self.train_env_data
+            self.market_observations = self.train_observations
+            self.episode_length = self.train_episode_length
+        
+        else:
+        
+            self.data = self.test_env_data
+            self.market_observations = self.test_observations
+        
+            # testing runs through the entire test period.
+            self.episode_length = None
+        
+        # Require a fresh reset after switching.
+        self.done = True
+
+
 
     def _get_observation(self):
 
-        start = self.current_idx - self.lookback + 1
-        end = self.current_idx + 1
+        row = self.data.iloc[self.index]
 
-        # 20 rows x 7 features.
-        market_state = self.features.iloc[
-            start:end
-        ][FEATURE_COLUMNS].to_numpy(dtype=np.float32)
+        market = self.market_observations[self.index]
 
-        if market_state.shape != (
-            self.lookback,
-            len(FEATURE_COLUMNS)
-        ):
-            raise RuntimeError("Invalid market observation shape.")
+        price = float(row["Close"])
 
-        market_state = market_state.flatten()
+        allocation = self.portfolio.get_allocation(price)
+        cash_ratio = self.portfolio.get_cash_ratio(price)
 
-        close = self._get_price(
-            self.current_idx,
-            "Close"
-        )
-
-        portfolio_state = np.array([
-            self.portfolio.allocation(close),
-            self.portfolio.cash_ratio(close)
-        ], dtype=np.float32)
-
-        state = np.concatenate([
-            market_state,
-            portfolio_state
+        observation = np.concatenate([
+            market,
+            np.array([allocation, cash_ratio], dtype=np.float32)
         ])
 
-        return state.astype(np.float32)
+        return observation.astype(np.float32)
 
-    # ===============================================
-    # Reset
-    # ===============================================
 
-    def reset(self, seed=None, options=None):
 
-        super().reset(seed=seed)
+    def reset(self):
 
-        if seed is not None:
-            self.np_random = np.random.default_rng(seed)
-
-        options = options or {}
-
-        # Allow deterministic starting points for testing.
-        if "start_idx" in options:
-
-            start_idx = int(options["start_idx"])
-
-            if not (
-                self.min_start <= start_idx <= self.max_start
-            ):
-                raise ValueError("Invalid episode starting index.")
-
-            self.current_idx = start_idx
-
+        if self.episode_length is None:
+            self.index = 0
         else:
-
-            self.current_idx = int(
-                self.np_random.integers(
-                    self.min_start,
-                    self.max_start + 1
-                )
-            )
-
-        # Every episode gets a fresh portfolio.
-        self.portfolio = Portfolio(
-            initial_cash=self.initial_cash,
-            fee_rate=self.fee_rate,
-            slippage_rate=self.slippage_rate
-        )
-
-        self.steps = 0
-
+            max_start = len(self.data) - self.episode_length
+            self.index = self.rng.integers(0, max_start)
+        
+        self.steps_elapsed = 0
+        self.done = False
+        
+        self.portfolio = Portfolio(self.initial_capital)
+        
         observation = self._get_observation()
-
+        
         info = {
-            "ticker": self.ticker,
-            "date": self.data.iloc[self.current_idx]["Date"],
-            "equity": self.initial_cash,
-            "allocation": 0.0
+            "date": self.data.iloc[self.index]["Date"],
+            "equity": self.portfolio.get_equity(
+                float(self.data.iloc[self.index]["Close"])
+            ),
+            "start_index": self.index
         }
-
+        
         return observation, info
 
-    # ===============================================
-    # Step
-    # ===============================================
+
 
     def step(self, action):
 
-        if self.portfolio is None:
-            raise RuntimeError("Call reset() before step().")
+        if self.done:
+            raise RuntimeError("Episode has ended. Call reset().")
 
-        if not self.action_space.contains(action):
-            # raise ValueError(f"Invalid action: {action}")
+        if self.index >= len(self.data) - 1:
+            raise RuntimeError("No more trading sessions available")
 
-            if not isinstance(action, (int, float, np.integer, np.floating)):
-                raise ValueError(f"Invalid action type: {type(action)}")
-            
-            action = float(action)
-            
-            if not np.isfinite(action) or not 0.0 <= action <= 1.0:
-                raise ValueError(f"Invalid allocation: {action}")
+        if (
+            not np.isscalar(action)
+            or not np.isfinite(action) 
+            or int(action) != action
+        ):
+            raise ValueError("Action must be an integer")
 
-        # -------------------------------------------
-        # Current portfolio value at previous close
-        # -------------------------------------------
+        action = int(action)
 
-        previous_close = self._get_price(
-            self.current_idx,
-            "Close"
+        if not 0 <= action < len(self.ACTIONS):
+            raise ValueError("Invalid action")
+
+        current_row = self.data.iloc[self.index]
+        next_row = self.data.iloc[self.index + 1]
+
+        # equity at today's close, before the transition.
+        equity_before = self.portfolio.get_equity(
+            float(current_row["Close"])
         )
 
-        equity_before = self.portfolio.equity(
-            previous_close
-        )
+        # process tomorrow's dividend entitlement, shares held at today's close are eligible.
+        dividend = float(next_row["Dividends"])
 
-        # -------------------------------------------
-        # Advance one trading session
-        # -------------------------------------------
+        if dividend > 0:
+            dividend_info = self.portfolio.receive_dividend(dividend)
+        else:
+            dividend_info = None
 
-        next_idx = self.current_idx + 1
-
-        next_row = self.data.iloc[next_idx]
-
-        # -------------------------------------------
-        # Corporate actions
-        # -------------------------------------------
-
-        # Apply split before dividend and trading.
-        # This adjusts the share count to the new
-        # share basis before processing the ex-date.
-
-        split_ratio = float(next_row["Stock Splits"])
-
-        if split_ratio > 0:
-            self.portfolio.apply_split(split_ratio)
-
-        # Dividend entitlement is based on holdings
-        # before today's opening trade.
-
-        dividend_per_share = float(
-            next_row["Dividends"]
-        )
-
-        if dividend_per_share > 0:
-
-            self.portfolio.apply_dividend(
-                dividend_per_share
-            )
-
-        # -------------------------------------------
-        # Execute action at next day's OPEN
-        # -------------------------------------------
-
-        target_allocation = float(
-            self.ACTIONS[int(action)]
-        )
-
-        next_open = float(next_row["Open"])
+        # execute the agent's action at tomorrow's Open.
+        execution_price = float(next_row["Open"])
 
         trade_info = self.portfolio.rebalance(
-            target_allocation=target_allocation,
-            market_price=next_open
+            target_allocation=self.ACTIONS[action],
+            price=execution_price,
+            fee_rate=self.fee_rate
         )
 
-        # -------------------------------------------
-        # Mark portfolio at next day's CLOSE
-        # -------------------------------------------
+        # mark portfolio to market at tomorrow's Close.
+        close_price = float(next_row["Close"])
+        equity_after = self.portfolio.get_equity(close_price)
 
-        next_close = float(next_row["Close"])
+        if not np.isfinite(equity_after) or equity_after <= 0:
+            raise RuntimeError("Invalid portfolio equity")
 
-        equity_after = self.portfolio.equity(
-            next_close
-        )
+        if self.portfolio.cash < -1e-8:
+            raise RuntimeError("Negative cash balance")
 
-        # -------------------------------------------
-        # Reward
-        # -------------------------------------------
+        if self.portfolio.shares < -1e-8:
+            raise RuntimeError("Negative share balance")
 
-        if equity_before <= 0 or equity_after <= 0:
-            raise RuntimeError(
-                "Non-positive portfolio equity encountered."
-            )
+        reward = np.log(equity_after / equity_before)
 
-        reward = float(
-            np.log(equity_after / equity_before)
-        )
+        if not np.isfinite(reward):
+            raise RuntimeError("Invalid reward")
 
-        # -------------------------------------------
-        # Update environment
-        # -------------------------------------------
-
-        self.current_idx = next_idx
-        self.steps += 1
-
+        # advance environment.
+        self.index += 1
+        self.steps_elapsed += 1
+        
+        terminated = False
+        truncated = False
+        
+        if self.episode_length is None:
+            terminated = self.index == len(self.data) - 1
+        else:
+            truncated = self.steps_elapsed >= self.episode_length
+        
+        self.done = terminated or truncated
         observation = self._get_observation()
 
-        # Dataset/episode boundary is a truncation,
-        # not an economic termination.
-        terminated = False
-
-        truncated = (
-            self.steps >= self.episode_length
-            or self.current_idx >= len(self.data) - 1
-        )
-
         info = {
-            "ticker": self.ticker,
             "date": next_row["Date"],
-
-            "action": int(action),
-            "target_allocation": target_allocation,
-
+            "action": action,
+            "target_allocation": self.ACTIONS[action],
+            "execution_price": execution_price,
+            "close_price": close_price,
+            "dividend": dividend,
+            "dividend_info": dividend_info,
+            "trade": trade_info,
             "equity_before": equity_before,
             "equity_after": equity_after,
-
-            "cash": self.portfolio.cash,
-            "shares": self.portfolio.shares,
-
-            "allocation": self.portfolio.allocation(next_close),
-
-            "dividend_receivable": self.portfolio.dividend_receivable,
-
-            "dividend": dividend_per_share,
-            "split": split_ratio,
-
-            "trade": trade_info
+            "reward": reward
         }
 
-        return (
-            observation,
-            reward,
-            terminated,
-            truncated,
-            info
-        )
-
-    # ===============================================
-    # Close
-    # ===============================================
-
-    def close(self):
-        pass
+        return observation, reward, terminated, truncated, info

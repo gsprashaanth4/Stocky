@@ -1,8 +1,8 @@
 import numpy as np
 import pandas as pd
 
-
-FEATURE_COLUMNS = [
+# the features to be computed for the observation
+FEATURES = [
     "Return1",
     "Return5",
     "Return20",
@@ -13,110 +13,75 @@ FEATURE_COLUMNS = [
 ]
 
 
-def calculate_features(df):
-
-    df = df.copy()
-
-    # Ensure chronological ordering.
-    df = df.sort_values("Date").reset_index(drop=True)
-
-    close = df["Adj Close"].astype(float)
-    volume = df["Volume"].astype(float)
-
-    # --------------------------------------------------
-    # 1. Returns
-    # --------------------------------------------------
-
-    df["Return1"] = close.pct_change(1)
-    df["Return5"] = close.pct_change(5)
-    df["Return20"] = close.pct_change(20)
-
-    # --------------------------------------------------
-    # 2. Relative Price Deviation from MA10
-    # --------------------------------------------------
-
-    ma10 = close.rolling(window=10).mean()
-
-    df["RPD10"] = (close - ma10) / ma10
-
-    # --------------------------------------------------
-    # 3. Volatility
-    # --------------------------------------------------
-
-    df["Volatility20"] = (
-        df["Return1"]
-        .rolling(window=20)
-        .std(ddof=0)
-    )
-
-    # --------------------------------------------------
-    # 4. Relative Volume
-    # --------------------------------------------------
-
-    # Average volume of the PREVIOUS 20 sessions.
-    avg_volume20 = (
-        volume
-        .rolling(window=20)
-        .mean()
-        .shift(1)
-    )
-
-    df["RelativeVolume"] = volume / avg_volume20
-
-    # --------------------------------------------------
-    # 5. RSI (Wilder's smoothing)
-    # --------------------------------------------------
-
+def calculate_rsi(close, period=14):
     delta = close.diff()
 
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
+    gains = delta.clip(lower=0)
+    losses = -delta.clip(upper=0)
 
-    period = 14
+    avg_gain = pd.Series(np.nan, index=close.index)
+    avg_loss = pd.Series(np.nan, index=close.index)
 
-    avg_gain = gain.ewm(
-        alpha=1 / period,
-        min_periods=period,
-        adjust=False
-    ).mean()
+    # Initial averages: simple averages of first 14 changes.
+    avg_gain.iloc[period] = gains.iloc[1:period + 1].mean()
+    avg_loss.iloc[period] = losses.iloc[1:period + 1].mean()
 
-    avg_loss = loss.ewm(
-        alpha=1 / period,
-        min_periods=period,
-        adjust=False
-    ).mean()
+    # Subsequent averages: Wilder smoothing.
+    for i in range(period + 1, len(close)):
+
+        avg_gain.iloc[i] = (
+            avg_gain.iloc[i - 1] * (period - 1)
+            + gains.iloc[i]
+        ) / period
+
+        avg_loss.iloc[i] = (
+            avg_loss.iloc[i - 1] * (period - 1)
+            + losses.iloc[i]
+        ) / period
 
     rs = avg_gain / avg_loss
 
     rsi = 100 - (100 / (1 + rs))
 
-    # Handle edge cases.
-    rsi = rsi.mask(
-        (avg_loss == 0) & (avg_gain > 0),
-        100
+    rsi.loc[(avg_loss == 0) & (avg_gain > 0)] = 100
+    rsi.loc[(avg_loss == 0) & (avg_gain == 0)] = 50
+
+    return rsi
+
+
+def calculate_features(data):
+    result = data.copy()
+
+    price = result["Adj Close"]
+
+    # Price-based features use dividend-and-split-adjusted prices.
+    result["Return1"] = price.pct_change(1)
+    result["Return5"] = price.pct_change(5)
+    result["Return20"] = price.pct_change(20)
+
+    ma10 = price.rolling(10).mean()
+
+    result["RPD10"] = (price - ma10) / ma10
+
+    result["Volatility20"] = (
+        result["Return1"].rolling(20).std()
     )
 
-    rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss > 0),
-        0
+    # Do not include today's volume in its own reference average.
+    previous_avg_volume = (
+        result["Volume"].rolling(20).mean().shift(1)
     )
 
-    rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss == 0),
-        50
+    result["RelativeVolume"] = (
+        result["Volume"] / previous_avg_volume
     )
 
-    df["RSI14"] = rsi
+    result["RSI14"] = calculate_rsi(price, 14)
 
-    # --------------------------------------------------
-    # 6. Clean invalid values
-    # --------------------------------------------------
+    # Remove invalid values.
+    result.replace([np.inf, -np.inf], np.nan, inplace=True)
 
-    df = df.replace([np.inf, -np.inf], np.nan)
-
-    # Remove rows where any feature is unavailable.
-    df = df.dropna(subset=FEATURE_COLUMNS)
-
-    df = df.reset_index(drop=True)
-
-    return df
+    # Retain only rows with all required features.
+    result.dropna(subset=FEATURES, inplace=True)
+    result.reset_index(drop=True, inplace=True)
+    return result
